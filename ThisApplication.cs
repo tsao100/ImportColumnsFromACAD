@@ -30,6 +30,13 @@ namespace ImportColumnsFromACAD
             public double Thickness { get; set; }
         }
 
+                // 定義樓版資料結構
+        public class SlabData
+        {
+            public CurveLoop Boundary { get; set; }
+        }
+
+
         private void Module_Startup(object sender, EventArgs e)
         {
             // Revit 2024 Macro VSTA 自動建立
@@ -67,6 +74,7 @@ namespace ImportColumnsFromACAD
             // 3. 從選擇的 CAD Link 取得幾何資訊
             List<ColumnData> columnDataList = new List<ColumnData>();
             List<WallData> wallDataList = new List<WallData>();
+            List<SlabData> slabDataList = new List<SlabData>();
 
             GeometryElement geoElem = selectedCadLink.get_Geometry(new Options());
             if (geoElem == null)
@@ -110,6 +118,17 @@ namespace ImportColumnsFromACAD
                                     if (colData != null)
                                         columnDataList.Add(colData);
                                 }
+                            }                            
+                            // 處理樓版
+                            else if (layerName == "-SLAB")
+                            {
+                                IList<XYZ> points = polyLine.GetCoordinates();
+                                if (points.Count >= 4) // 至少 3 點 + 封閉點
+                                {
+                                    SlabData slabData = AnalyzeSlabPolyline(points);
+                                    if (slabData != null)
+                                        slabDataList.Add(slabData);
+                                }
                             }
                         }
                     }
@@ -129,6 +148,8 @@ namespace ImportColumnsFromACAD
                         }
                     }
                 }
+                // 額外處理：從 GeometryInstance 中提取所有曲線（包含圓弧）
+                ExtractSlabCurvesFromGeometry(instGeom, doc, slabDataList);
 
                 // 分析牆線配對
                 wallDataList.AddRange(AnalyzeWallLines(wallLines));
@@ -146,6 +167,7 @@ namespace ImportColumnsFromACAD
 
             int createdColumns = 0;
             int createdWalls = 0;
+            int createdSlabs = 0;
 
             using (Transaction tx = new Transaction(doc, "Create Columns and Walls from CAD"))
             {
@@ -221,12 +243,265 @@ namespace ImportColumnsFromACAD
                     }
                 }
 
+                // 8. 建立樓版
+                foreach (var slabData in slabDataList)
+                {
+                    try
+                    {
+                        FloorType floorType = GetOrCreateFloorType(doc);
+                        
+                        if (floorType == null) continue;
+
+                        // 建立樓版邊界
+                        List<CurveLoop> curveLoops = new List<CurveLoop>();
+                        curveLoops.Add(slabData.Boundary);
+                        
+                        Floor floor = Floor.Create(doc, curveLoops, floorType.Id, level.Id);
+                        
+                        if (floor != null)
+                        {
+                            // 設定為結構樓版
+                            Parameter structuralParam = floor.get_Parameter(BuiltInParameter.FLOOR_PARAM_IS_STRUCTURAL);
+                            if (structuralParam != null && !structuralParam.IsReadOnly)
+                            {
+                                structuralParam.Set(1);
+                            }
+                            
+                            createdSlabs++;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        // 繼續處理其他樓版
+                    }
+                }
+
                 tx.Commit();
             }
 
-            TaskDialog.Show("Done", string.Format("Created {0} columns and {1} walls from CAD link.", 
-                createdColumns, createdWalls));
+            TaskDialog.Show("Done", string.Format("Created {0} columns, {1} walls and {2} slabs from CAD link.", 
+                createdColumns, createdWalls, createdSlabs));
         }
+
+                // -------------------------
+        // 從 GeometryElement 中提取樓版曲線（支援圓弧）
+        // -------------------------
+        private void ExtractSlabCurvesFromGeometry(GeometryElement geomElem, Document doc, List<SlabData> slabDataList)
+        {
+            // 收集 -SLAB 圖層的所有曲線
+            Dictionary<string, List<Curve>> curvesByLayer = new Dictionary<string, List<Curve>>();
+            
+            foreach (GeometryObject geoObj in geomElem)
+            {
+                Curve curve = geoObj as Curve;
+                if (curve != null)
+                {
+                    GraphicsStyle gs = doc.GetElement(curve.GraphicsStyleId) as GraphicsStyle;
+                    if (gs != null)
+                    {
+                        string layerName = gs.GraphicsStyleCategory.Name.Trim();
+                        if (layerName == "-SLAB")
+                        {
+                            if (!curvesByLayer.ContainsKey(layerName))
+                                curvesByLayer[layerName] = new List<Curve>();
+                            
+                            curvesByLayer[layerName].Add(curve);
+                        }
+                    }
+                }
+            }
+            
+            // 如果找到 -SLAB 圖層的曲線，嘗試組成 CurveLoop
+            if (curvesByLayer.ContainsKey("-SLAB"))
+            {
+                List<Curve> slabCurves = curvesByLayer["-SLAB"];
+                if (slabCurves.Count > 0)
+                {
+                    List<CurveLoop> loops = TryCreateCurveLoops(slabCurves);
+                    foreach (var loop in loops)
+                    {
+                        slabDataList.Add(new SlabData { Boundary = loop });
+                    }
+                }
+            }
+        }
+        
+        // -------------------------
+        // 嘗試從曲線列表建立 CurveLoop（處理圓弧和直線）
+        // -------------------------
+        private List<CurveLoop> TryCreateCurveLoops(List<Curve> curves)
+        {
+            List<CurveLoop> result = new List<CurveLoop>();
+            
+            if (curves.Count == 0) return result;
+            
+            try
+            {
+                // 嘗試建立單一 CurveLoop
+                CurveLoop loop = new CurveLoop();
+                List<Curve> unusedCurves = new List<Curve>(curves);
+                
+                // 開始第一條曲線
+                Curve currentCurve = unusedCurves[0];
+                loop.Append(currentCurve);
+                unusedCurves.RemoveAt(0);
+                
+                XYZ currentEnd = currentCurve.GetEndPoint(1);
+                double tolerance = 0.001; // 1mm 容差
+                
+                // 持續尋找連接的曲線
+                while (unusedCurves.Count > 0)
+                {
+                    bool found = false;
+                    
+                    for (int i = 0; i < unusedCurves.Count; i++)
+                    {
+                        Curve testCurve = unusedCurves[i];
+                        XYZ testStart = testCurve.GetEndPoint(0);
+                        XYZ testEnd = testCurve.GetEndPoint(1);
+                        
+                        // 檢查起點是否連接到當前終點
+                        if (currentEnd.DistanceTo(testStart) < tolerance)
+                        {
+                            loop.Append(testCurve);
+                            currentEnd = testEnd;
+                            unusedCurves.RemoveAt(i);
+                            found = true;
+                            break;
+                        }
+                        // 檢查終點是否連接到當前終點（需要反向）
+                        else if (currentEnd.DistanceTo(testEnd) < tolerance)
+                        {
+                            // 建立反向曲線
+                            Curve reversedCurve = CreateReversedCurve(testCurve);
+                            if (reversedCurve != null)
+                            {
+                                loop.Append(reversedCurve);
+                                currentEnd = reversedCurve.GetEndPoint(1);
+                                unusedCurves.RemoveAt(i);
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    
+                    if (!found) break;
+                }
+                
+                // 檢查是否形成封閉迴路
+                if (loop.NumberOfCurves() >= 3)
+                {
+                    XYZ loopStart = loop.First().GetEndPoint(0);
+                    XYZ loopEnd = loop.Last().GetEndPoint(1);
+                    
+                    if (loopStart.DistanceTo(loopEnd) < tolerance)
+                    {
+                        result.Add(loop);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                // 無法建立有效的 CurveLoop
+            }
+            
+            return result;
+        }
+        
+        // -------------------------
+        // 建立反向曲線
+        // -------------------------
+        private Curve CreateReversedCurve(Curve curve)
+        {
+            try
+            {
+                if (curve is Line)
+                {
+                    Line line = curve as Line;
+                    return Line.CreateBound(line.GetEndPoint(1), line.GetEndPoint(0));
+                }
+                else if (curve is Arc)
+                {
+                    Arc arc = curve as Arc;
+                    return Arc.Create(arc.GetEndPoint(1), arc.GetEndPoint(0), arc.Evaluate(0.5, true));
+                }
+                else
+                {
+                    // 其他類型的曲線，嘗試使用 CreateReversed
+                    return curve.CreateReversed();
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // -------------------------
+        // 分析樓版 PolyLine 取得邊界
+        // -------------------------
+        private SlabData AnalyzeSlabPolyline(IList<XYZ> points)
+        {
+            if (points.Count < 4) return null; // 至少需要 3 點 + 封閉點
+
+            try
+            {
+                CurveLoop curveLoop = new CurveLoop();
+                
+                // 建立 CurveLoop (不包含最後一個封閉點)
+                for (int i = 0; i < points.Count - 1; i++)
+                {
+                    XYZ start = points[i];
+                    XYZ end = points[i + 1];
+                    
+                    // 確保點不相同
+                    if (start.DistanceTo(end) > 0.001)
+                    {
+                        Line line = Line.CreateBound(start, end);
+                        curveLoop.Append(line);
+                    }
+                }
+                
+                // 檢查是否形成有效的封閉邊界
+                if (curveLoop.NumberOfCurves() >= 3)
+                {
+                    return new SlabData
+                    {
+                        Boundary = curveLoop
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                // 無法建立有效的 CurveLoop
+            }
+
+            return null;
+        }
+
+        // -------------------------
+        // 尋找或建立樓版類型
+        // -------------------------
+        private FloorType GetOrCreateFloorType(Document doc)
+        {
+            // 尋找結構樓版類型
+            FloorType structuralFloorType = new FilteredElementCollector(doc)
+                .OfClass(typeof(FloorType))
+                .Cast<FloorType>()
+                .FirstOrDefault(f => f.Name.Contains("結構") || f.Name.Contains("Structural"));
+
+            if (structuralFloorType != null)
+                return structuralFloorType;
+
+            // 找不到結構樓版，使用任何樓版類型
+            FloorType anyFloorType = new FilteredElementCollector(doc)
+                .OfClass(typeof(FloorType))
+                .Cast<FloorType>()
+                .FirstOrDefault();
+
+            return anyFloorType;
+        }
+
 
         // -------------------------
         // 分析牆線配對
