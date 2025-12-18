@@ -1,0 +1,108 @@
+###########################################################
+# Revit / Autodesk
+###########################################################
+
+# Revit macro & addin runtime folders
+*.addin
+*.bundle/
+
+# Revit-generated backups
+*.rvt.bak
+*.rfa.bak
+
+# Journal & log files
+Journal.*.txt
+*.log
+
+
+###########################################################
+# Visual Studio
+###########################################################
+
+# Build results
+[Bb]in/
+[Oo]bj/
+
+# User-specific VS files
+*.user
+*.suo
+*.rsuser
+*.userosscache
+*.sln.docstates
+
+# VS cache
+.vs/
+
+# Test results
+TestResults/
+
+
+###########################################################
+# .NET / C#
+###########################################################
+
+# NuGet
+packages/
+*.nupkg
+*.snupkg
+
+# Assemblies
+*.dll
+*.pdb
+*.exe
+
+# XML documentation
+*.xml
+
+
+###########################################################
+# Revit Macro Specific
+###########################################################
+
+# Revit macro cache (user profile)
+AppData/
+Autodesk/
+
+# Revit macro temporary files
+*.macro
+*.addin.manifest
+
+
+###########################################################
+# AutoCAD (Interop / Optional)
+###########################################################
+
+# AutoCAD temp & backup files
+*.ac$~
+*.bak
+*.sv$~
+*.dwl
+*.dwl2
+*.err
+
+# AutoCAD CUIX backups
+*.cuix.bak
+
+
+###########################################################
+# Windows
+###########################################################
+
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+
+###########################################################
+# Editors / Misc
+###########################################################
+
+*.tmp
+*.temp
+*.swp
+*.lock
+
+# Rider / VS Code
+.idea/
+.vscode/
+*.code-workspace
